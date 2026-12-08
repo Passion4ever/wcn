@@ -49,6 +49,60 @@ fn keep(filter: Option<&Filter>, p: &CpuProc) -> bool {
     filter.is_none_or(|f| f.hit(&p.user, &p.cmd))
 }
 
+/// CPU 进程表的排序依据,[s] 循环切换。都是降序([r] 反序只在 CPU 单页)。
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub enum SortKey {
+    #[default]
+    Cpu,
+    Mem,
+    Time,
+}
+
+impl SortKey {
+    pub fn next(self) -> Self {
+        match self {
+            SortKey::Cpu => SortKey::Mem,
+            SortKey::Mem => SortKey::Time,
+            SortKey::Time => SortKey::Cpu,
+        }
+    }
+    fn label(self) -> &'static str {
+        match self {
+            SortKey::Cpu => "CPU%",
+            SortKey::Mem => "内存",
+            SortKey::Time => "运行时长",
+        }
+    }
+    /// 表头里对应的列名(在它后面标 ▼/▲)
+    fn column(self) -> &'static str {
+        match self {
+            SortKey::Cpu => "CPU%",
+            SortKey::Mem => "RES",
+            SortKey::Time => "TIME",
+        }
+    }
+}
+
+/// CPU 单页的滚动位置。render 按实际能显示的行数把 top 收回合法范围,并回填 page,
+/// 主循环据此处理 PgUp/PgDn —— 一页多少行只有 render 知道。
+#[derive(Clone, Copy, Default)]
+pub struct Scroll {
+    pub top: usize,
+    pub page: usize,
+}
+
+/// 筛选 + 排序后的 CPU 进程。采样端已按瞬时 CPU% 降序;其余用稳定排序,
+/// 同值时保持 CPU% 的先后。
+fn cpu_view<'a>(snap: &'a Snapshot, filter: Option<&Filter>, sort: SortKey) -> Vec<&'a CpuProc> {
+    let mut v: Vec<&CpuProc> = snap.cpu_procs.iter().filter(|p| keep(filter, p)).collect();
+    match sort {
+        SortKey::Cpu => {}
+        SortKey::Mem => v.sort_by(|a, b| b.rss.cmp(&a.rss)),
+        SortKey::Time => v.sort_by(|a, b| b.age.cmp(&a.age)),
+    }
+    v
+}
+
 fn dim() -> Style {
     Style::default().add_modifier(Modifier::DIM)
 }
@@ -238,7 +292,8 @@ fn me_style(user: &str, me: &str) -> Option<Style> {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn render(f: &mut Frame, snap: &Snapshot, mode: Mode, rev: bool, me: &str, host: &str, now: &str, paused: bool,
+pub fn render(f: &mut Frame, snap: &Snapshot, mode: Mode, rev: bool, sort: SortKey, scroll: &mut Scroll,
+              me: &str, host: &str, now: &str, paused: bool,
               filter: Option<&Filter>, typing: Option<&str>) {
     let area = f.area();
     let w = area.width as usize;
@@ -274,24 +329,33 @@ pub fn render(f: &mut Frame, snap: &Snapshot, mode: Mode, rev: bool, me: &str, h
         render_header(f, chunks[0], snap, host, now, paused);
         let n = h.saturating_sub(6).max(3);
         // 筛选在完整进程集合上做(采样端已不再截断),否则会静默漏掉大量进程
-        let mut procs: Vec<&CpuProc> = snap.cpu_procs.iter().filter(|p| keep(filter, p)).collect();
+        let mut procs = cpu_view(snap, filter, sort);
         if rev {
             procs.reverse();
         }
-        let shown = procs.len().min(n);
+        // 先收回合法范围再相加(End 键会把 top 设成 usize::MAX)
+        scroll.top = scroll.top.min(procs.len().saturating_sub(n));
+        scroll.page = n;
+        let page = &procs[scroll.top..(scroll.top + n).min(procs.len())];
         let order = if rev { "升序" } else { "降序" };
         let tag = filter.map(|f| f.tag()).unwrap_or_default();
         let title = format!("CPU 进程{}", tag);
-        let count = format!(" 共 {} · 显示 {} · {} ", procs.len(), shown, order);
+        // 一屏放得下就说"显示 N";放不下说清楚现在看的是第几条到第几条
+        let range = if procs.len() > n {
+            format!("第 {}-{}", scroll.top + 1, scroll.top + page.len())
+        } else {
+            format!("显示 {}", page.len())
+        };
+        let count = format!(" 共 {} · {} · 按 {} {} ", procs.len(), range, sort.label(), order);
         let inner_w = chunks[1].width.saturating_sub(2) as usize;
-        let lines = cpu_lines(&procs[..shown], me, true, inner_w);
+        let lines = cpu_lines(page, me, true, inner_w, sort, rev);
         let bc = if filter.is_some() { Color::Yellow } else { Color::Blue };
         f.render_widget(
             Paragraph::new(lines)
                 .block(panel(&title, bc).title_top(Line::from(count).right_aligned())),
             chunks[1],
         );
-        f.render_widget(Paragraph::new(hint_line(paused, typing, true)), chunks[2]);
+        f.render_widget(Paragraph::new(hint_line(paused, typing, true, w)), chunks[2]);
         return;
     }
 
@@ -313,7 +377,7 @@ pub fn render(f: &mut Frame, snap: &Snapshot, mode: Mode, rev: bool, me: &str, h
         }
         s.len()
     };
-    let cprocs: Vec<&CpuProc> = snap.cpu_procs.iter().filter(|p| keep(filter, p)).collect();
+    let cprocs = cpu_view(snap, filter, sort);
     let remaining = h.saturating_sub(2 + top_h);
     let cpu_chrome = 4; // 边框2 + 表头1 + 横线1
 
@@ -327,7 +391,8 @@ pub fn render(f: &mut Frame, snap: &Snapshot, mode: Mode, rev: bool, me: &str, h
     // 这块空表纯属占地方,直接不画,把 4 行让给 CPU 进程。
     let gpu_procs_h = if ngpu == 0 || remaining < 4 { 0 } else { 4 + gp_content };
     // .max(1):筛出 0 条时也保留面板(否则整块凭空消失,像是坏了)
-    let want_cpu = cprocs.len().min(10).max(1);
+    // 不设上限:原来封顶 10 行,大终端下面板底部空出一大片,而进程明明还有上千个
+    let want_cpu = cprocs.len().max(1);
     let cpu_rows = remaining.saturating_sub(gpu_procs_h + cpu_chrome).min(want_cpu);
     let cpu_panel_h = if cpu_rows >= 1 { cpu_rows + cpu_chrome } else { 0 };
 
@@ -351,12 +416,12 @@ pub fn render(f: &mut Frame, snap: &Snapshot, mode: Mode, rev: bool, me: &str, h
     if cpu_panel_h > 0 {
         let procs: Vec<&CpuProc> = cprocs.iter().take(cpu_rows).copied().collect();
         let inner_w = chunks[3].width.saturating_sub(2) as usize;
-        let lines = cpu_lines(&procs, me, false, inner_w);
+        let lines = cpu_lines(&procs, me, false, inner_w, sort, false);
         let tag = filter.map(|f| f.tag()).unwrap_or_default();
         let bc = if filter.is_some() { Color::Yellow } else { Color::Blue };
         // 不写死 "Top 10":实际行数由剩余高度决定,可能只有 1 行;筛选后更要给总数
         let title = format!("CPU 进程{}", tag);
-        let count = format!(" 共 {} · 显示 {} ", cprocs.len(), cpu_rows);
+        let count = format!(" 共 {} · 显示 {} · 按 {} ", cprocs.len(), cpu_rows, sort.label());
         f.render_widget(
             Paragraph::new(lines)
                 .block(panel(&title, bc).title_top(Line::from(count).right_aligned())),
@@ -364,11 +429,11 @@ pub fn render(f: &mut Frame, snap: &Snapshot, mode: Mode, rev: bool, me: &str, h
         );
     }
     let hint = chunks.last().unwrap();
-    f.render_widget(Paragraph::new(hint_line(paused, typing, false)), *hint);
+    f.render_widget(Paragraph::new(hint_line(paused, typing, false, w)), *hint);
 }
 
 /// 底部提示行。输入搜索时整行让位给搜索框。
-fn hint_line<'a>(paused: bool, typing: Option<&str>, cpu_page: bool) -> Line<'a> {
+fn hint_line<'a>(paused: bool, typing: Option<&str>, cpu_page: bool, width: usize) -> Line<'a> {
     if let Some(buf) = typing {
         return Line::from(vec![
             Span::raw("  "),
@@ -379,12 +444,21 @@ fn hint_line<'a>(paused: bool, typing: Option<&str>, cpu_page: bool) -> Line<'a>
         ]);
     }
     let pk = if paused { "[p] 继续" } else { "[p] 暂停" };
-    // 标签收紧到最小宽度 60 列也放得下(加了 u / 搜索两项后,原来的写法会被截掉"退出")
-    let head = if cpu_page { "  [c] 返回  [r] 反序" } else { "  [c] CPU页" };
-    Line::from(Span::styled(
-        format!("{}  [u] 仅我  [/] 搜索  {}  [q] 退出", head, pk),
-        dim(),
-    ))
+    // (文字, 重要性):放不下时从重要性最低的开始省,[q] 退出永远留着。
+    // 不能简单从尾部截断 —— 那样最先丢的正好是"退出"。
+    let mut items: Vec<(&str, u8)> = if cpu_page {
+        vec![("[c] 返回", 8), ("[s] 排序", 6), ("[r] 反序", 3), ("[↑↓ PgUp/Dn] 翻页", 5)]
+    } else {
+        vec![("[c] CPU页", 8), ("[s] 排序", 6)]
+    };
+    items.extend([("[u] 仅我", 4), ("[/] 搜索", 7), (pk, 2), ("[q] 退出", 9)]);
+    let fits = |it: &[(&str, u8)]| 2 + it.iter().map(|(t, _)| str_w(t) + 2).sum::<usize>() <= width;
+    while !fits(&items) && items.len() > 1 {
+        let (i, _) = items.iter().enumerate().min_by_key(|(_, (_, p))| *p).unwrap();
+        items.remove(i);
+    }
+    let text: Vec<&str> = items.iter().map(|(t, _)| *t).collect();
+    Line::from(Span::styled(format!("  {}", text.join("  ")), dim()))
 }
 
 fn render_header(f: &mut Frame, area: Rect, snap: &Snapshot, host: &str, now: &str, paused: bool) {
@@ -537,6 +611,15 @@ fn render_sys(f: &mut Frame, area: Rect, snap: &Snapshot) {
     }
 }
 
+/// 显卡数据超过这么多秒没更新,就在 GPU 面板上标出来(正常每 0.8s 一份)。
+const GPU_STALE_SECS: f64 = 3.0;
+
+/// GPU 概览显存条的宽度范围(见 render_gpu_overview)。
+const BAR_MIN: usize = 10;
+const BAR_MAX: usize = 20;
+/// 列距超过这个数时,才开始把多余宽度挪给显存条。
+const GAP_MAX: usize = 4;
+
 fn render_gpu_overview(f: &mut Frame, area: Rect, snap: &Snapshot) {
     let title = if snap.driver.is_empty() {
         "GPU".to_string()
@@ -545,12 +628,28 @@ fn render_gpu_overview(f: &mut Frame, area: Rect, snap: &Snapshot) {
     } else {
         format!("GPU · 驱动 {} · CUDA {}", snap.driver, snap.cuda)
     };
-    let block = panel(&title, Color::Green);
+    let mut block = panel(&title, Color::Green);
+    // 显卡数据在单独线程里读,驱动卡住时这里的数字会停住 —— 必须写出来,
+    // 否则停住的旧数字看上去和正常的一模一样
+    if !snap.gpus.is_empty() && snap.gpu_age > GPU_STALE_SECS {
+        block = block.title_top(
+            Line::from(Span::styled(
+                format!(" 显卡响应慢 · 数据停在 {:.0} 秒前 ", snap.gpu_age),
+                Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+            ))
+            .right_aligned(),
+        );
+    }
     let inner = block.inner(area);
     f.render_widget(block, area);
     let iw = inner.width as usize;
     if snap.gpus.is_empty() {
-        f.render_widget(Paragraph::new(" 无 NVIDIA GPU / 驱动库(NVML)不可用"), inner);
+        let msg = if snap.gpu_wait {
+            " 正在读取显卡…(驱动响应慢)"
+        } else {
+            " 无 NVIDIA GPU / 驱动库(NVML)不可用"
+        };
+        f.render_widget(Paragraph::new(msg), inner);
         return;
     }
     let show_membar = iw >= 80;
@@ -572,7 +671,7 @@ fn render_gpu_overview(f: &mut Frame, area: Rect, snap: &Snapshot) {
     let tw = snap.gpus.iter().map(|g| gb(g.mt).to_string().len()).max().unwrap_or(2);
     let gb_of = |g: &crate::parse::Gpu| format!("{:>3}/{:>tw$}G", gb(g.mu), gb(g.mt), tw = tw);
     let max_gb = snap.gpus.iter().map(|g| str_w(&gb_of(g))).max().unwrap_or(5);
-    let vram_content = if show_membar { 11 + max_gb } else { max_gb }; // 块条10+空格1+GB
+    let vram_content = if show_membar { BAR_MIN + 1 + max_gb } else { max_gb }; // 块条+空格1+GB
     // 列内容宽 = max(表头, 各行)
     let mut w = [0usize; 6];
     for (i, hdr) in headers.iter().enumerate() {
@@ -588,8 +687,18 @@ fn render_gpu_overview(f: &mut Frame, area: Rect, snap: &Snapshot) {
     }
     // 剩余宽度做成列间等间距(左右各留 1)
     let content_sum: usize = w.iter().sum();
-    let avail = iw.saturating_sub(content_sum + 2);
+    let mut avail = iw.saturating_sub(content_sum + 2);
     let ngaps = 5usize;
+    // 宽屏时列距不能无限摊大(160 列时卡号与名称隔 17 格,读一行要来回扫):
+    // 宽屏时先把列距超出 GAP_MAX 的部分挪给显存条,让条稍长更细腻;条封顶 BAR_MAX,
+    // 再多的宽度仍平均摊回列距 —— 不封顶的话 220 列时条长约 120 格,一大片 █ 很难看。
+    let mut bar_w = BAR_MIN;
+    if show_membar && avail > ngaps * GAP_MAX {
+        let grow = (avail - ngaps * GAP_MAX).min(BAR_MAX - BAR_MIN);
+        bar_w += grow;
+        w[2] += grow;
+        avail -= grow;
+    }
     let gap = (avail / ngaps).max(1);
     let extra = if avail >= ngaps { avail % ngaps } else { 0 };
     let gap_at = |i: usize| " ".repeat(gap + if i < extra { 1 } else { 0 });
@@ -655,9 +764,9 @@ fn render_gpu_overview(f: &mut Frame, area: Rect, snap: &Snapshot) {
         let mut vram: Vec<Span> = Vec::new();
         let mut vw = 0;
         if show_membar {
-            vram.extend(cell_bar(mratio as f64, 10));
+            vram.extend(cell_bar(mratio as f64, bar_w));
             vram.push(Span::raw(" "));
-            vw += 11;
+            vw += bar_w + 1;
         }
         vw += str_w(&gb);
         vram.push(Span::styled(gb, pct_style(mratio as f64)));
@@ -803,7 +912,8 @@ fn render_gpu_procs(f: &mut Frame, area: Rect, snap: &Snapshot, me: &str, budget
 }
 
 /// CPU 进程表(SIMPLE_HEAVY:表头对齐 + 全宽 ━ 横线 + 行,无竖线)。
-fn cpu_lines<'a>(procs: &[&CpuProc], me: &str, with_swap: bool, inner_w: usize) -> Vec<Line<'a>> {
+fn cpu_lines<'a>(procs: &[&CpuProc], me: &str, with_swap: bool, inner_w: usize, sort: SortKey, rev: bool)
+    -> Vec<Line<'a>> {
     // 列宽
     let (w_pid, w_user, w_cpu, w_mem, w_res, w_swap, w_time) = (7, 10, 6, 5, 6, 6, 7); // w_cpu=6:满载可达 11200%
     let fixed = w_pid + w_user + w_cpu + w_mem + w_res + w_time + if with_swap { w_swap } else { 0 };
@@ -830,7 +940,13 @@ fn cpu_lines<'a>(procs: &[&CpuProc], me: &str, with_swap: bool, inner_w: usize) 
     let mut lines: Vec<Line> = Vec::new();
     let mut hs: Vec<Span> = vec![Span::raw(" ".repeat(lead))];
     for (name, wd, al) in &head_cols {
-        hs.push(Span::styled(pad(name, *wd, *al), hdr_style()));
+        // 当前排序列:列名后标 ▼(降序)/▲(升序)
+        let name = if *name == sort.column() {
+            format!("{}{}", name, if rev { "▲" } else { "▼" })
+        } else {
+            name.to_string()
+        };
+        hs.push(Span::styled(pad(&name, *wd, *al), hdr_style()));
         hs.push(sp());
     }
     hs.push(Span::styled("COMMAND", hdr_style()));
@@ -921,6 +1037,7 @@ mod tests {
                 rss: 100000,
                 swap: (i as i64) * 50000,
                 etime: "5m".into(),
+                age: 300,
                 cmd: "python y.py".into(),
             })
             .collect();
@@ -935,6 +1052,8 @@ mod tests {
             uptime: 50.0 * 86400.0 + 4.0 * 3600.0,
             load: (13.48, 18.18, 26.75),
             ncpu: 112,
+            gpu_wait: false,
+            gpu_age: 0.5,
             driver: "570.211.01".into(),
             cuda: "12.8".into(),
         }
@@ -946,7 +1065,8 @@ mod tests {
         let backend = TestBackend::new(w, h);
         let mut term = Terminal::new(backend).unwrap();
         let paused = rev; // 顺带覆盖 paused 两种取值
-        term.draw(|f| render(f, snap, mode, rev, "u", "host", "2026-06-30 00:00:00", paused, filter, typing))
+        term.draw(|f| render(f, snap, mode, rev, SortKey::Cpu, &mut Scroll::default(), "u", "host",
+                         "2026-06-30 00:00:00", paused, filter, typing))
             .unwrap();
     }
 
@@ -1056,6 +1176,112 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn screen(snap: &Snapshot, w: u16, h: u16) -> Vec<String> {
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| render(f, snap, Mode::Full, false, SortKey::Cpu, &mut Scroll::default(), "u", "host",
+                             "now", false, None, None))
+            .unwrap();
+        let buf = term.backend().buffer().clone();
+        // 宽字符(中文)后面跟一个占位格,拼字符串时跳过它
+        (0..h)
+            .map(|y| {
+                let mut line = String::new();
+                let mut x = 0;
+                while x < w {
+                    let sym = buf[(x, y)].symbol();
+                    line.push_str(sym);
+                    x += sym.chars().next().map_or(1, disp_w) as u16;
+                }
+                line
+            })
+            .collect()
+    }
+
+    #[test]
+    fn t_cpu_panel_fills_tall_terminal() {
+        // 大终端:CPU 进程面板要用满剩余高度,不能封顶 10 行后底下空一片
+        let snap = mk_snap(4, 4, 60, 61.0);
+        let s = screen(&snap, 160, 45);
+        let title = s.iter().find(|l| l.contains("共 60 · 显示")).expect("CPU 面板标题");
+        let n: usize = title.split("显示 ").nth(1).unwrap().split_whitespace().next().unwrap().parse().unwrap();
+        assert!(n > 10, "只显示 {n} 行");
+        // 最后一行是提示行,倒数第二行应是面板下边框(中间没有空行)
+        assert!(s[s.len() - 2].starts_with('╰'), "面板下方仍有空行:{:?}", s[s.len() - 2]);
+    }
+
+    #[test]
+    fn t_gpu_overview_bar_width() {
+        // 显存条:宽屏时加长,但封顶 BAR_MAX(220 列时不能拉成一大片 █)
+        let snap = mk_snap(4, 0, 5, 61.0);
+        let bar_len = |w: u16| -> usize {
+            let s = screen(&snap, w, 45);
+            let row = s.iter().find(|l| l.contains("A800 80GB")).unwrap().clone();
+            row.chars().filter(|c| "░▒▓█".contains(*c)).count()
+        };
+        for w in [100u16, 160, 220] {
+            assert_eq!(bar_len(w), BAR_MAX, "w={w}");
+        }
+    }
+
+    #[test]
+    fn t_gpu_stale_and_wait() {
+        let mut snap = mk_snap(4, 2, 5, 61.0);
+        let has = |snap: &Snapshot, t: &str| screen(snap, 160, 45).iter().any(|l| l.contains(t));
+        assert!(!has(&snap, "数据停在"), "正常时不该有告警");
+        snap.gpu_age = 7.2;
+        assert!(has(&snap, "数据停在 7 秒前"));
+        // 还没拿到第一份数据:说"读取中",不能说"无 GPU"
+        let mut snap = mk_snap(0, 0, 5, 61.0);
+        snap.gpu_wait = true;
+        assert!(has(&snap, "正在读取显卡"));
+        assert!(!has(&snap, "无 NVIDIA GPU"));
+    }
+
+    #[test]
+    fn t_sort_keys() {
+        let mut snap = mk_snap(0, 0, 0, 0.0);
+        let mk = |pid: &str, rss: i64, age: i64| CpuProc {
+            pid: pid.into(), user: "u".into(), pcpu: "0".into(), pmem: "0".into(),
+            rss, swap: 0, etime: "-".into(), age, cmd: "x".into(),
+        };
+        // 采样端给的顺序就是 CPU% 降序:a b c
+        snap.cpu_procs = vec![mk("a", 10, 300), mk("b", 30, 100), mk("c", 20, 200)];
+        let pids = |k| cpu_view(&snap, None, k).iter().map(|p| p.pid.clone()).collect::<Vec<_>>();
+        assert_eq!(pids(SortKey::Cpu), ["a", "b", "c"]);
+        assert_eq!(pids(SortKey::Mem), ["b", "c", "a"]);
+        assert_eq!(pids(SortKey::Time), ["a", "c", "b"]);
+        assert_eq!(SortKey::Cpu.next().next().next(), SortKey::Cpu);
+    }
+
+    #[test]
+    fn t_scroll_clamped() {
+        // 60 个进程、45 行高:一页 39 行,top 最多 21;按 End(usize::MAX)不能越界或 panic
+        let snap = mk_snap(0, 0, 60, 0.0);
+        let mut term = Terminal::new(TestBackend::new(120, 45)).unwrap();
+        for (want_top, start) in [(0, 0), (21, usize::MAX), (21, 30), (5, 5)] {
+            let mut sc = Scroll { top: start, page: 0 };
+            term.draw(|f| render(f, &snap, Mode::Cpu, false, SortKey::Mem, &mut sc, "u", "h", "t",
+                                 false, None, None)).unwrap();
+            assert_eq!((sc.top, sc.page), (want_top, 39), "start={start}");
+        }
+    }
+
+    #[test]
+    fn t_hint_line_keeps_quit() {
+        let text = |cpu: bool, w: usize| -> String {
+            hint_line(false, None, cpu, w).spans.iter().map(|s| s.content.to_string()).collect()
+        };
+        for cpu in [false, true] {
+            for w in [60usize, 80, 120, 200] {
+                let t = text(cpu, w);
+                assert!(str_w(&t) <= w, "w={w} 溢出:{t}");
+                assert!(t.contains("[q] 退出"), "w={w} 丢了退出:{t}");
+            }
+        }
+        // 宽屏时一项都不省
+        assert!(text(true, 200).contains("翻页") && text(true, 200).contains("[r] 反序"));
     }
 
     #[test]

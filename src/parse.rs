@@ -129,6 +129,69 @@ pub fn parse_vmstat(text: &str) -> (i64, i64) {
     (si, so)
 }
 
+/// /proc/<pid>/stat 里本工具用到的字段。
+#[derive(Debug, Clone, PartialEq)]
+pub struct PidStat {
+    pub comm: String,
+    /// utime + stime(时钟滴答)
+    pub jiffies: i64,
+    /// 进程启动时刻,开机后的时钟滴答数
+    pub start: i64,
+    pub rss_pages: i64,
+    pub kthread: bool,
+}
+
+/// 解析 /proc/<pid>/stat。comm 可含空格和括号,所以从最后一个 ')' 之后再按空白切。
+/// 字段号见 proc(5):flags=9 utime=14 stime=15 starttime=22 rss=24(')' 后第 1 个是 state=3)。
+pub fn parse_pid_stat(text: &str) -> Option<PidStat> {
+    let l = text.find('(')?;
+    let r = text.rfind(')')?;
+    let rest: Vec<&str> = text.get(r + 1..)?.split_whitespace().collect();
+    if rest.len() < 22 {
+        return None;
+    }
+    let n = |i: usize| rest[i].parse::<i64>().ok();
+    let flags = rest[6].parse::<u64>().ok()?;
+    Some(PidStat {
+        comm: text[l + 1..r].to_string(),
+        jiffies: n(11)? + n(12)?,
+        start: n(19)?,
+        rss_pages: n(21)?,
+        kthread: flags & 0x0020_0000 != 0, // PF_KTHREAD
+    })
+}
+
+/// 从 /proc/<pid>/status 取 (有效 uid, VmSwap kB)。缺行时 uid=None、swap=0。
+/// 用有效 uid(Uid 行第 2 个数)而非真实 uid:与 ps/top 的 USER 一致 —— sudo、fusermount
+/// 这类 setuid 程序在 ps 里显示为 root。
+pub fn parse_pid_status(text: &str) -> (Option<u32>, i64) {
+    let (mut uid, mut swap) = (None, 0);
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:") {
+            uid = rest.split_whitespace().nth(1).and_then(|s| s.parse().ok());
+        } else if let Some(rest) = line.strip_prefix("VmSwap:") {
+            swap = pi(rest.split_whitespace().next().unwrap_or("0"));
+        }
+    }
+    (uid, swap)
+}
+
+/// /proc/<pid>/cmdline(参数以 NUL 分隔)→ 一行命令,同 ps 的 args。
+/// 换行/Tab 等控制字符换成空格(同 ps),否则参数里的换行会把表格行撑断。
+/// 空(内核线程/僵尸进程)则用 [comm]。
+pub fn cmdline_str(raw: &[u8], comm: &str) -> String {
+    let s: String = String::from_utf8_lossy(raw)
+        .trim_end_matches('\0')
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    if s.trim().is_empty() {
+        format!("[{}]", comm)
+    } else {
+        s
+    }
+}
+
 /// 单进程瞬时 CPU%(可超 100,跨核累加)。缺前值/无间隔则 0。
 pub fn proc_cpu_pct(prev: Option<i64>, cur: Option<i64>, dt: f64) -> f64 {
     match (prev, cur) {
@@ -264,6 +327,40 @@ mod tests {
         assert_eq!(fmt_uptime(50 * 86400 + 4 * 3600 + 57 * 60), "50天4时");
         assert_eq!(fmt_uptime(3 * 3600 + 20 * 60), "3时20分");
         assert_eq!(fmt_uptime(45 * 60), "45分");
+    }
+
+    #[test]
+    fn t_pid_stat() {
+        // 真实样本(用户进程),comm 里带空格和右括号也要正确切分
+        let line = "906126 (py thon) x) S 1 906126 906126 0 -1 4194560 1000 0 0 0 \
+                    6123456 12345 0 0 20 0 30 0 1047000000 100000000 2386944 18446744073709551615";
+        let s = parse_pid_stat(line).unwrap();
+        assert_eq!(s.comm, "py thon) x");
+        assert_eq!(s.jiffies, 6123456 + 12345);
+        assert_eq!(s.start, 1047000000);
+        assert_eq!(s.rss_pages, 2386944);
+        assert!(!s.kthread);
+        // 内核线程:flags 含 PF_KTHREAD(0x200000 = 2097152)
+        let k = "2 (kthreadd) S 0 0 0 0 -1 2129984 0 0 0 0 0 5 0 0 20 0 1 0 2 0 0 18446744073709551615";
+        assert!(parse_pid_stat(k).unwrap().kthread);
+        assert_eq!(parse_pid_stat("garbage"), None);
+        assert_eq!(parse_pid_stat("1 (x) S 1 2"), None); // 字段不够
+    }
+
+    #[test]
+    fn t_pid_status() {
+        let txt = "Name:\tpython\nUid:\t1002\t1002\t1002\t1002\nVmRSS:\t 100 kB\nVmSwap:\t    5120 kB\n";
+        assert_eq!(parse_pid_status(txt), (Some(1002), 5120));
+        // setuid 程序:真实 uid 128,有效 uid 0 —— 取有效的(ps 显示 root)
+        assert_eq!(parse_pid_status("Uid:\t128\t0\t0\t0\n").0, Some(0));
+        assert_eq!(parse_pid_status("Name:\tkworker\n"), (None, 0));
+    }
+
+    #[test]
+    fn t_cmdline_str() {
+        assert_eq!(cmdline_str(b"python\0-u\0a b.py\0", "python"), "python -u a b.py");
+        assert_eq!(cmdline_str(b"", "kthreadd"), "[kthreadd]");
+        assert_eq!(cmdline_str(b"sh\0-c\0echo 1\necho\t2\0", "sh"), "sh -c echo 1 echo 2");
     }
 
     #[test]

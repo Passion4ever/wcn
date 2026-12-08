@@ -14,7 +14,7 @@ use ratatui::crossterm::{
 };
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
-use render::{Filter, Mode};
+use render::{Filter, Mode, Scroll, SortKey};
 use std::cell::RefCell;
 use std::io::{self, Write};
 use std::panic::AssertUnwindSafe;
@@ -106,12 +106,24 @@ fn read_host() -> String {
         .to_string()
 }
 
+/// 本地时间。原来每帧 fork 一个 `date` 进程,换成 libc 进程内取(时区同样读 /etc/localtime 或 TZ)。
 fn now_str() -> String {
-    Command::new("date")
-        .arg("+%Y-%m-%d %H:%M:%S")
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_default()
+    unsafe {
+        let t = libc::time(std::ptr::null_mut());
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&t, &mut tm).is_null() {
+            return String::new();
+        }
+        format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+            tm.tm_year + 1900,
+            tm.tm_mon + 1,
+            tm.tm_mday,
+            tm.tm_hour,
+            tm.tm_min,
+            tm.tm_sec
+        )
+    }
 }
 
 const INSTALL_URL: &str = "https://raw.githubusercontent.com/Passion4ever/wcn/main/install.sh";
@@ -191,7 +203,9 @@ fn handle_args() -> bool {
                  wcn --version   显示版本\n  \
                  wcn --help      显示本帮助\n\n\
                  界面按键:\n  \
-                 c  只看 CPU 进程   r  反序   p  定格   q  退出\n  \
+                 c  只看 CPU 进程   s  切换排序(CPU% / 内存 / 运行时长)\n  \
+                 r  反序   ↑↓ PgUp PgDn Home End  翻页(CPU 单页)\n  \
+                 p  定格   q  退出\n  \
                  u  只看自己的进程(再按一次取消)\n  \
                  /  搜索(用户名或命令,回车确认 / Esc 取消)",
                 env!("CARGO_PKG_VERSION")
@@ -251,13 +265,18 @@ fn main() -> io::Result<()> {
 
     let mut mode = Mode::Full;
     let mut rev = false;
+    let mut sort = SortKey::Cpu;            // [s] 循环切换
+    let mut scroll = Scroll::default();     // CPU 单页的翻页位置
     let mut paused = false;
     // 当前显示的快照(暂停时冻结:不再拉新数据,连时钟一起定格)
     let mut cur: Option<(Snapshot, u64, String)> = None;
     let mut filter: Option<Filter> = None;      // [u] 只看自己 / [/] 搜索
     let mut typing: Option<String> = None;      // Some=正在输入搜索词
     // 重绘去重键:filter/typing 必须在内,否则按键后要等下一帧才重画,暂停时永不重画
-    let mut last: Option<(u64, u16, u16, bool, bool, bool, Option<Filter>, Option<String>)> = None;
+    // sort / scroll 同理:按键要立刻生效
+    #[allow(clippy::type_complexity)]
+    let mut last: Option<(u64, u16, u16, bool, bool, bool, Option<Filter>, Option<String>, SortKey, usize)> =
+        None;
 
     loop {
         // 未暂停时拉取最新快照(连同采集时刻的时钟一起存);暂停时保持冻结
@@ -302,11 +321,11 @@ fn main() -> io::Result<()> {
             if let Some((snap, ver, now)) = &cur {
                 let size = terminal.size()?;
                 let key = (*ver, size.width, size.height, matches!(mode, Mode::Cpu), rev, paused,
-                           filter.clone(), typing.clone());
+                           filter.clone(), typing.clone(), sort, scroll.top);
                 if last != Some(key.clone()) {
                     last = Some(key);
                     terminal.draw(|f| {
-                        render::render(f, snap, mode, rev, &me, &host, now, paused,
+                        render::render(f, snap, mode, rev, sort, &mut scroll, &me, &host, now, paused,
                                        filter.as_ref(), typing.as_deref())
                     })?;
                     pending.append(&mut sink.0.borrow_mut()); // 取出这帧字节
@@ -327,6 +346,7 @@ fn main() -> io::Result<()> {
                             KeyCode::Enter => {
                                 let q = typing.take().unwrap_or_default().trim().to_string();
                                 filter = if q.is_empty() { None } else { Some(Filter::Text(q)) };
+                                scroll.top = 0;
                             }
                             KeyCode::Backspace => {
                                 typing.as_mut().unwrap().pop();
@@ -336,6 +356,11 @@ fn main() -> io::Result<()> {
                         }
                         continue;
                     }
+                    // 换视图 / 排序 / 筛选后列表整个变了,停在原来的第 N 行没有意义,回到第一页
+                    if matches!(k.code, KeyCode::Char('c' | 's' | 'r' | 'u') | KeyCode::Esc) {
+                        scroll.top = 0;
+                    }
+                    let cpu_page = mode == Mode::Cpu;
                     match k.code {
                         KeyCode::Char('q') => break,
                         KeyCode::Char('c') if ctrl => break, // raw 模式 Ctrl-C
@@ -345,7 +370,15 @@ fn main() -> io::Result<()> {
                                 Mode::Cpu => Mode::Full,
                             }
                         }
+                        KeyCode::Char('s') => sort = sort.next(),
                         KeyCode::Char('r') => rev = !rev,
+                        // 翻页只在 CPU 单页;越界由 render 收回(它才知道一页几行)
+                        KeyCode::Up if cpu_page => scroll.top = scroll.top.saturating_sub(1),
+                        KeyCode::Down if cpu_page => scroll.top = scroll.top.saturating_add(1),
+                        KeyCode::PageUp if cpu_page => scroll.top = scroll.top.saturating_sub(scroll.page.max(1)),
+                        KeyCode::PageDown if cpu_page => scroll.top = scroll.top.saturating_add(scroll.page.max(1)),
+                        KeyCode::Home if cpu_page => scroll.top = 0,
+                        KeyCode::End if cpu_page => scroll.top = usize::MAX,
                         KeyCode::Char('p') => paused = !paused, // 定格 / 继续
                         // 只看自己 ⇄ 全部(从任何筛选状态按一下都是"只看自己")
                         KeyCode::Char('u') => {
